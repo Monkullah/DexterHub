@@ -13,11 +13,12 @@ local UserInputService  = game:GetService("UserInputService")
 local TweenService      = game:GetService("TweenService")
 local HttpService       = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local VIM               = game:GetService("VirtualInputManager")
 local localPlayer       = Players.LocalPlayer
 local camera            = workspace.CurrentCamera
 
-local GENV = (getgenv and getgenv()) or _G
+local GENV = _G
+pcall(function() if getgenv then GENV = getgenv() end end)
+print("[DexterHub] adım 1: başlıyor")
 if GENV.DexterHubUnload then pcall(GENV.DexterHubUnload) end
 for _, n in ipairs({ "DexterHub_Pre", "DexterHub_Aim", "DexterHub_Third" }) do
     pcall(function() RunService:UnbindFromRenderStep(n) end)
@@ -171,8 +172,7 @@ local function callWait(fn, ...)
     return table.unpack(res, 2, res.n)
 end
 
-local PSc      = localPlayer:FindFirstChild("PlayerScripts") or localPlayer:WaitForChild("PlayerScripts", 10)
-local RSShared = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage:WaitForChild("Shared", 5)
+local PSc, RSShared = nil, nil -- loadGameModules() doldurur
 
 local function ctl(name)
     if not PSc then return nil end
@@ -189,14 +189,27 @@ local function sharedMod(name)
     return nil
 end
 
-local Cam, Move = ctl("Camera"), ctl("Movement")
-local WCfg      = sharedMod("WeaponConfig")
+local Cam, Move, WCfg = nil, nil, nil
 
-if game.GameId ~= FC_GAMEID then
-    dlog("UYARI: bu oyun Fearless Contract değil, oyun modülleri bulunamayabilir")
+-- Menü açıldıktan sonra arka planda çalışır: executor bir fonksiyonu engellerse menü yine de gelir
+local function loadGameModules()
+    if game.GameId ~= FC_GAMEID then
+        dlog("UYARI: bu oyun Fearless Contract değil, oyun modülleri bulunamayabilir")
+    end
+    PSc      = localPlayer:FindFirstChild("PlayerScripts") or localPlayer:WaitForChild("PlayerScripts", 10)
+    RSShared = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage:WaitForChild("Shared", 5)
+    dlog("modül yükleme: Camera")
+    Cam = ctl("Camera")
+    dlog("modül yükleme: Movement")
+    Move = ctl("Movement")
+    dlog("modül yükleme: WeaponConfig")
+    WCfg = sharedMod("WeaponConfig")
+    dlog(string.format("modüller: Camera=%s Movement=%s WeaponConfig=%s",
+        tostring(Cam ~= nil), tostring(Move ~= nil), tostring(WCfg ~= nil)))
+    if not Cam then
+        dlog("Camera modülü yok: aim çıkışı mousemoverel'e düşecek")
+    end
 end
-dlog(string.format("modüller: Camera=%s Movement=%s WeaponConfig=%s",
-    tostring(Cam ~= nil), tostring(Move ~= nil), tostring(WCfg ~= nil)))
 
 -- ============================================================
 -- GENEL YARDIMCILAR
@@ -272,9 +285,17 @@ end
 -- ============================================================
 -- DRAWING / ESP
 -- ============================================================
+local drawingWarned = false
 local function D(type_, props)
-    local d = Drawing.new(type_)
-    for k, v in pairs(props) do d[k] = v end
+    local ok, d = pcall(function() return Drawing.new(type_) end)
+    if not ok or d == nil then
+        if not drawingWarned then
+            drawingWarned = true
+            dlog("Drawing yok veya engelli: ESP ve FOV çemberleri çalışmaz")
+        end
+        d = setmetatable({}, { __index = function() return function() end end })
+    end
+    for k, v in pairs(props) do pcall(function() d[k] = v end) end
     return d
 end
 
@@ -553,11 +574,23 @@ end)
 -- ============================================================
 local rage = { pressed = false, releaseAt = 0, lastShot = 0, locked = false }
 
+local VIM, vimTried = nil, false
+local function getVIM()
+    if not vimTried then
+        vimTried = true
+        local ok, svc = pcall(function() return game:GetService("VirtualInputManager") end)
+        if ok then VIM = svc else dlog("VirtualInputManager engelli: mouse1press yoksa auto fire çalışmaz") end
+    end
+    return VIM
+end
+
 local function setMouse(down)
     if down and mouse1press then pcall(mouse1press); return end
     if (not down) and mouse1release then pcall(mouse1release); return end
+    local vim = getVIM()
+    if not vim then return end
     local v = camera.ViewportSize
-    pcall(VIM.SendMouseButtonEvent, VIM, v.X / 2, v.Y / 2, 0, down, game, 0)
+    pcall(vim.SendMouseButtonEvent, vim, v.X / 2, v.Y / 2, 0, down, game, 0)
 end
 
 local function setLock(on)
@@ -1065,6 +1098,7 @@ local function tween(o, t, props)
     TweenService:Create(o, TweenInfo.new(t, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
 end
 
+print("[DexterHub] adım 2: menü kuruluyor")
 local gui = new("ScreenGui", {
     Name = "DexterHub", ResetOnSpawn = false,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
@@ -1930,5 +1964,7 @@ task.spawn(function()
     end
 end)
 
+print("[DexterHub] adım 3: döngüler bağlandı")
+task.spawn(guard("modules", loadGameModules))
 notify("DexterHub v5 loaded — " .. CFG.MenuKey .. " opens the menu")
 print("[DexterHub v5] Yüklendi — Menü: " .. CFG.MenuKey)
