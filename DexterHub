@@ -1,0 +1,1934 @@
+-- DexterHub v5.0 | MoNk
+-- Hedef oyun: Fearless Contract (GameId 10768266283)
+-- Menü: P (Misc > Main'den değiştirilebilir)
+--
+-- Oyun modülleri (Camera.addLook/addRecoil/isAiming, Movement.setLocked, WeaponConfig.get/ids) senin
+-- yapıştırdığın Stizzyyy scriptindeki kullanımdan alındı. Doğrulanmamış olanlar:
+--   * No Spread / No Recoil'in dokunduğu alan isimleri (PAT tablosu) -> tahmin, Debug sekmesiyle doğrula
+--   * Ateş darbe süresi (0.04s) ve Hit tolerance varsayılanı -> oyunda ayarla
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local HttpService       = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VIM               = game:GetService("VirtualInputManager")
+local localPlayer       = Players.LocalPlayer
+local camera            = workspace.CurrentCamera
+
+local GENV = (getgenv and getgenv()) or _G
+if GENV.DexterHubUnload then pcall(GENV.DexterHubUnload) end
+for _, n in ipairs({ "DexterHub_Pre", "DexterHub_Aim", "DexterHub_Third" }) do
+    pcall(function() RunService:UnbindFromRenderStep(n) end)
+end
+
+local FC_GAMEID = 10768266283
+local alive, menuOpen = true, false
+local conns = {}
+local function track(c) conns[#conns + 1] = c; return c end
+
+-- ============================================================
+-- CONFIG
+-- ============================================================
+local CFG = {
+    -- Ragebot
+    RageEnabled        = false,
+    RageKey            = "None",
+    RageFOV            = 180,
+    ShowRageFOV        = true,
+    RageHitboxes       = { Head = true, Chest = true, Stomach = true, Arms = false, Legs = false },
+    RageMultiPoint     = true,
+    RageVisCheck       = true,
+    RageIgnoreNonSolid = true,
+    RageOrigin         = "Camera",
+    RageSort           = "Distance",
+    RageMaxDist        = 500,
+    RageSkipFF         = true,
+    RagePrediction     = 0.00,
+    RageAutoFire       = true,
+    RageFireMode       = "Pulse",
+    RageFireDelay      = 0.07,
+    RageTolerance      = 2.0,
+    RageAutoStop       = false,
+
+    -- Legitbot / Aimbot
+    AimbotEnabled  = false,
+    AimbotKey      = "MouseButton2",
+    AimbotMode     = "Hold",
+    AimbotFOV      = 150,
+    AimbotSmooth   = 0,
+    AimbotBone     = "Head",
+    AimbotVisCheck = true,
+    AimbotSticky   = true,
+    ShowFOV        = true,
+
+    -- Anti Aim
+    SpinEnabled = false,
+    SpinMode    = "Spin",
+    SpinSpeed   = 720,
+    SpinReverse = false,
+    JitterAngle = 60,
+
+    -- Players (ESP)
+    BoxESP      = true,
+    NameESP     = true,
+    DistanceESP = true,
+    HealthBar   = true,
+    MaxDistance = 1000,
+    TeamCheck   = false,
+
+    -- World
+    ThirdPerson   = false,
+    ThirdDistance = 10,
+    ThirdHeight   = 1.5,
+
+    -- Misc
+    Bhop      = false,
+    NoSpread  = false,
+    NoRecoil  = false,
+    RemoteSpy = false,
+    MenuKey   = "P",
+}
+
+local COL = {
+    win    = Color3.fromRGB(8, 14, 23),
+    side   = Color3.fromRGB(10, 18, 29),
+    group  = Color3.fromRGB(13, 23, 36),
+    line   = Color3.fromRGB(24, 41, 62),
+    ctl    = Color3.fromRGB(16, 29, 46),
+    off    = Color3.fromRGB(28, 42, 62),
+    accent = Color3.fromRGB(30, 150, 235),
+    text   = Color3.fromRGB(226, 232, 242),
+    muted  = Color3.fromRGB(108, 124, 148),
+
+    box    = Color3.fromRGB(255, 50, 50),
+    dist   = Color3.fromRGB(180, 180, 180),
+    hp     = Color3.fromRGB(0, 220, 80),
+    lowhp  = Color3.fromRGB(255, 50, 50),
+    fov    = Color3.fromRGB(255, 220, 0),
+}
+
+local HB_ORDER = { "Head", "Chest", "Stomach", "Arms", "Legs" }
+local HB_PARTS = {
+    Head    = { "Head" },
+    Chest   = { "UpperTorso", "Torso" },
+    Stomach = { "LowerTorso", "HumanoidRootPart" },
+    Arms    = { "LeftUpperArm", "RightUpperArm", "Left Arm", "Right Arm" },
+    Legs    = { "LeftUpperLeg", "RightUpperLeg", "Left Leg", "Right Leg" },
+}
+local BONE_PARTS = {
+    Head    = { "Head" },
+    Chest   = { "UpperTorso", "Torso", "HumanoidRootPart" },
+    Stomach = { "LowerTorso", "HumanoidRootPart" },
+}
+
+-- ============================================================
+-- LOG / GUARD
+-- ============================================================
+local logLines = {}
+local logLabel
+
+local function dlog(msg)
+    print("[DexterHub] " .. tostring(msg))
+    logLines[#logLines + 1] = tostring(msg)
+    if #logLines > 200 then table.remove(logLines, 1) end
+    if logLabel then logLabel.Text = table.concat(logLines, "\n") end
+end
+
+local function guard(name, fn)
+    local reported = false
+    return function(...)
+        local ok, err = pcall(fn, ...)
+        if not ok and not reported then
+            reported = true
+            dlog("HATA " .. name .. ": " .. tostring(err))
+        end
+    end
+end
+
+-- ============================================================
+-- OYUN MODÜLLERİ
+-- ============================================================
+-- yield etmez: BindToRenderStep içinde güvenle çağrılır
+local function callGame(fn, ...)
+    local res
+    task.spawn(function(...) res = table.pack(pcall(fn, ...)) end, ...)
+    if res and res[1] then return table.unpack(res, 2, res.n) end
+    return nil
+end
+
+-- yükleme anında kullanılır (en fazla 5 sn bekler)
+local function callWait(fn, ...)
+    local res
+    task.spawn(function(...) res = table.pack(pcall(fn, ...)) end, ...)
+    local t0 = os.clock()
+    while not res do
+        if os.clock() - t0 > 5 then return nil end
+        task.wait()
+    end
+    if not res[1] then return nil end
+    return table.unpack(res, 2, res.n)
+end
+
+local PSc      = localPlayer:FindFirstChild("PlayerScripts") or localPlayer:WaitForChild("PlayerScripts", 10)
+local RSShared = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage:WaitForChild("Shared", 5)
+
+local function ctl(name)
+    if not PSc then return nil end
+    local c = PSc:FindFirstChild("Controllers", true)
+    local m = (c and c:FindFirstChild(name)) or PSc:FindFirstChild(name, true)
+    if m and m:IsA("ModuleScript") then return callWait(require, m) end
+    return nil
+end
+
+local function sharedMod(name)
+    if not RSShared then return nil end
+    local m = RSShared:FindFirstChild(name, true)
+    if m and m:IsA("ModuleScript") then return callWait(require, m) end
+    return nil
+end
+
+local Cam, Move = ctl("Camera"), ctl("Movement")
+local WCfg      = sharedMod("WeaponConfig")
+
+if game.GameId ~= FC_GAMEID then
+    dlog("UYARI: bu oyun Fearless Contract değil, oyun modülleri bulunamayabilir")
+end
+dlog(string.format("modüller: Camera=%s Movement=%s WeaponConfig=%s",
+    tostring(Cam ~= nil), tostring(Move ~= nil), tostring(WCfg ~= nil)))
+
+-- ============================================================
+-- GENEL YARDIMCILAR
+-- ============================================================
+local function isEnemy(p)
+    if p == localPlayer then return false end
+    if CFG.TeamCheck and p.Team ~= nil and p.Team == localPlayer.Team then return false end
+    return true
+end
+
+local function angles(v)
+    return math.deg(math.asin(math.clamp(v.Y, -1, 1))), math.deg(math.atan2(-v.X, -v.Z))
+end
+
+local function wrap(a) return (a + 180) % 360 - 180 end
+
+local function aimDelta(targetPos)
+    local cf = camera.CFrame
+    local wp, wy = angles((targetPos - cf.Position).Unit)
+    local cp, cy = angles(cf.LookVector)
+    return wp - cp, wrap(wy - cy)
+end
+
+local function bindDown(name)
+    if name == nil or name == "None" then return false end
+    if name == "MouseButton1" or name == "MouseButton2" or name == "MouseButton3" then
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType[name])
+    end
+    local ok, kc = pcall(function() return Enum.KeyCode[name] end)
+    return ok and kc ~= nil and UserInputService:IsKeyDown(kc)
+end
+
+local function inputMatches(name, input)
+    if name == nil or name == "None" then return false end
+    if input.UserInputType == Enum.UserInputType.Keyboard then return input.KeyCode.Name == name end
+    return input.UserInputType.Name == name
+end
+
+-- origin'den pos'a kadar duvar var mı? Şeffaf / CanCollide=false parçaları atlar.
+local function lineClear(origin, pos, targetChar, ownChar)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    local ignore = { ownChar }
+    params.FilterDescendantsInstances = ignore
+
+    local dir = pos - origin
+    if dir.Magnitude < 0.01 then return true end
+
+    for _ = 1, 10 do
+        local res = workspace:Raycast(origin, dir, params)
+        if not res then return true end
+        local inst = res.Instance
+        if targetChar and inst:IsDescendantOf(targetChar) then return true end
+        if CFG.RageIgnoreNonSolid and (inst.Transparency >= 0.9 or not inst.CanCollide) then
+            ignore[#ignore + 1] = inst
+            params.FilterDescendantsInstances = ignore
+        else
+            return false
+        end
+    end
+    return false
+end
+
+local function firstPart(char, names)
+    for _, n in ipairs(names) do
+        local p = char:FindFirstChild(n)
+        if p and p:IsA("BasePart") then return p end
+    end
+    return nil
+end
+
+-- ============================================================
+-- DRAWING / ESP
+-- ============================================================
+local function D(type_, props)
+    local d = Drawing.new(type_)
+    for k, v in pairs(props) do d[k] = v end
+    return d
+end
+
+local fovAim  = D("Circle", { Radius = 150, Color = COL.fov, Thickness = 1, Filled = false, Visible = false, ZIndex = 10, NumSides = 64 })
+local fovRage = D("Circle", { Radius = 100, Color = COL.accent, Thickness = 1, Filled = false, Visible = false, ZIndex = 10, NumSides = 64 })
+
+local espObjs = {}
+
+local function createESP(p)
+    if espObjs[p] then return end
+    espObjs[p] = {
+        top    = D("Line", { Thickness = 1, Color = COL.box, Visible = false, ZIndex = 5 }),
+        bottom = D("Line", { Thickness = 1, Color = COL.box, Visible = false, ZIndex = 5 }),
+        left   = D("Line", { Thickness = 1, Color = COL.box, Visible = false, ZIndex = 5 }),
+        right  = D("Line", { Thickness = 1, Color = COL.box, Visible = false, ZIndex = 5 }),
+        name   = D("Text", { Size = 13, Color = Color3.new(1, 1, 1), Center = true, Outline = true, OutlineColor = Color3.new(0, 0, 0), Visible = false, ZIndex = 6 }),
+        dist   = D("Text", { Size = 11, Color = COL.dist, Center = true, Outline = true, OutlineColor = Color3.new(0, 0, 0), Visible = false, ZIndex = 6 }),
+        hpBg   = D("Line", { Thickness = 4, Color = Color3.new(0, 0, 0), Visible = false, ZIndex = 4 }),
+        hp     = D("Line", { Thickness = 3, Color = COL.hp, Visible = false, ZIndex = 5 }),
+    }
+end
+
+local function removeESP(p)
+    if not espObjs[p] then return end
+    for _, v in pairs(espObjs[p]) do pcall(function() v:Remove() end) end
+    espObjs[p] = nil
+end
+
+local function hideESP(obj)
+    for _, v in pairs(obj) do pcall(function() v.Visible = false end) end
+end
+
+local function getBBox(hrp)
+    local cf = hrp.CFrame
+    local corners = {
+        cf * Vector3.new( 2,  3,  1), cf * Vector3.new(-2,  3,  1),
+        cf * Vector3.new( 2, -3,  1), cf * Vector3.new(-2, -3,  1),
+        cf * Vector3.new( 2,  3, -1), cf * Vector3.new(-2,  3, -1),
+        cf * Vector3.new( 2, -3, -1), cf * Vector3.new(-2, -3, -1),
+    }
+    local mnX, mnY, mxX, mxY = math.huge, math.huge, -math.huge, -math.huge
+    local any = false
+    for _, v in ipairs(corners) do
+        local s, vis = camera:WorldToViewportPoint(v)
+        if vis then
+            any = true
+            if s.X < mnX then mnX = s.X end
+            if s.Y < mnY then mnY = s.Y end
+            if s.X > mxX then mxX = s.X end
+            if s.Y > mxY then mxY = s.Y end
+        end
+    end
+    return mnX, mnY, mxX, mxY, any
+end
+
+local espStep = guard("esp", function()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if not isEnemy(p) then
+            if espObjs[p] then hideESP(espObjs[p]) end
+            continue
+        end
+
+        local char = p.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+
+        if not hrp or not hum or hum.Health <= 0 then
+            if espObjs[p] then hideESP(espObjs[p]) end
+            continue
+        end
+
+        local lHRP = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local dist = lHRP and (hrp.Position - lHRP.Position).Magnitude or 99999
+        if dist > CFG.MaxDistance then
+            if espObjs[p] then hideESP(espObjs[p]) end
+            continue
+        end
+
+        if not espObjs[p] then createESP(p) end
+        local obj = espObjs[p]
+
+        local mnX, mnY, mxX, mxY, onScreen = getBBox(hrp)
+        if not onScreen then hideESP(obj); continue end
+
+        local h = mxY - mnY
+
+        if CFG.BoxESP then
+            obj.top.From    = Vector2.new(mnX, mnY); obj.top.To    = Vector2.new(mxX, mnY); obj.top.Visible    = true
+            obj.bottom.From = Vector2.new(mnX, mxY); obj.bottom.To = Vector2.new(mxX, mxY); obj.bottom.Visible = true
+            obj.left.From   = Vector2.new(mnX, mnY); obj.left.To   = Vector2.new(mnX, mxY); obj.left.Visible   = true
+            obj.right.From  = Vector2.new(mxX, mnY); obj.right.To  = Vector2.new(mxX, mxY); obj.right.Visible  = true
+        else
+            obj.top.Visible = false; obj.bottom.Visible = false; obj.left.Visible = false; obj.right.Visible = false
+        end
+
+        if CFG.NameESP then
+            obj.name.Text     = p.Name
+            obj.name.Position = Vector2.new((mnX + mxX) / 2, mnY - 15)
+            obj.name.Visible  = true
+        else obj.name.Visible = false end
+
+        if CFG.DistanceESP then
+            obj.dist.Text     = string.format("[%d]", math.floor(dist))
+            obj.dist.Position = Vector2.new((mnX + mxX) / 2, mxY + 2)
+            obj.dist.Visible  = true
+        else obj.dist.Visible = false end
+
+        if CFG.HealthBar then
+            local ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+            local bx    = mnX - 6
+            obj.hpBg.From  = Vector2.new(bx, mnY); obj.hpBg.To = Vector2.new(bx, mxY); obj.hpBg.Visible = true
+            obj.hp.From    = Vector2.new(bx, mxY); obj.hp.To   = Vector2.new(bx, mxY - h * ratio)
+            obj.hp.Color   = ratio > 0.4 and COL.hp or COL.lowhp
+            obj.hp.Visible = true
+        else obj.hpBg.Visible = false; obj.hp.Visible = false end
+    end
+end)
+
+local circlesStep = guard("circles", function()
+    local v = camera.ViewportSize
+    local c = Vector2.new(v.X / 2, v.Y / 2)
+    fovAim.Position, fovRage.Position = c, c
+
+    fovAim.Radius  = CFG.AimbotFOV
+    fovAim.Visible = CFG.AimbotEnabled and CFG.ShowFOV and not CFG.RageEnabled and not menuOpen
+
+    local show = CFG.RageEnabled and CFG.ShowRageFOV and CFG.RageFOV < 80 and not menuOpen
+    if show then
+        fovRage.Radius = (v.Y / 2) * math.tan(math.rad(CFG.RageFOV)) / math.tan(math.rad(camera.FieldOfView) / 2)
+    end
+    fovRage.Visible = show
+end)
+
+-- ============================================================
+-- AIM ÇIKIŞI
+-- Oyunun kamerası kendi açısını tutuyor; camera.CFrame'i elle set etmek her karede ezilir
+-- (eski rage bot'un "ghost mermi" yapmasının sebebi büyük ihtimalle buydu).
+-- Önce Camera.addLook denenir, işe yaramazsa kalibre edilmiş mousemoverel kullanılır.
+-- ============================================================
+local AimOut = { mode = nil, probing = false, k = 0.1, carry = Vector2.zero }
+
+local function probeAimOut()
+    if AimOut.mode or AimOut.probing then return end
+    AimOut.probing = true
+    task.spawn(function()
+        local function yaw()
+            local _, y = angles(camera.CFrame.LookVector)
+            return y
+        end
+        if Cam and Cam.addLook then
+            local y0 = yaw()
+            callGame(Cam.addLook, 0, 3)
+            task.wait(0.2)
+            if math.abs(wrap(yaw() - y0)) > 1 then
+                callGame(Cam.addLook, 0, -3)
+                AimOut.mode = "look"
+                dlog("aim çıkışı: Camera.addLook")
+                AimOut.probing = false
+                return
+            end
+        end
+        if mousemoverel then
+            local y0 = yaw()
+            pcall(mousemoverel, 12, 0)
+            task.wait(0.2)
+            local turned = math.abs(wrap(yaw() - y0))
+            pcall(mousemoverel, -12, 0)
+            if turned > 0.05 and turned < 30 then
+                AimOut.k = turned / 12
+                AimOut.mode = "mouse"
+                dlog(string.format("aim çıkışı: mousemoverel (%.3f derece/birim)", AimOut.k))
+                AimOut.probing = false
+                return
+            end
+        end
+        AimOut.mode = "none"
+        dlog("aim çıkışı bulunamadı (addLook ve mousemoverel çalışmadı)")
+        AimOut.probing = false
+    end)
+end
+
+local function aimReady()
+    if AimOut.mode == "look" or AimOut.mode == "mouse" then return true end
+    if not AimOut.mode then probeAimOut() end
+    return false
+end
+
+-- dp: + yukarı, dy: + sola (derece)
+local function aimApply(dp, dy)
+    if AimOut.mode == "look" then
+        callGame(Cam.addLook, dp, dy)
+    elseif AimOut.mode == "mouse" then
+        local mv = AimOut.carry + Vector2.new(-dy / AimOut.k, -dp / AimOut.k)
+        local mx = mv.X >= 0 and math.floor(mv.X) or math.ceil(mv.X)
+        local my = mv.Y >= 0 and math.floor(mv.Y) or math.ceil(mv.Y)
+        AimOut.carry = mv - Vector2.new(mx, my)
+        if mx ~= 0 or my ~= 0 then pcall(mousemoverel, mx, my) end
+    end
+end
+
+-- ============================================================
+-- LEGITBOT / AIMBOT (tuş atamalı)
+-- ============================================================
+local aimToggled, aimTarget = false, nil
+
+local function bonePos(char, bone)
+    local part = firstPart(char, BONE_PARTS[bone] or BONE_PARTS.Head)
+    if not part then return nil end
+    if bone == "Head" then return part.Position + Vector3.new(0, 0.1, 0) end
+    return part.Position
+end
+
+local function aimActive()
+    if not CFG.AimbotEnabled or CFG.RageEnabled or menuOpen then return false end
+    if UserInputService:GetFocusedTextBox() then return false end
+    local m = CFG.AimbotMode
+    if m == "Always" then return true end
+    if m == "Toggle" then return aimToggled end
+    return bindDown(CFG.AimbotKey)
+end
+
+local aimbotStep = guard("aimbot", function(dt)
+    if not aimActive() then aimTarget = nil; return end
+    local ownChar = localPlayer.Character
+    local ownHum  = ownChar and ownChar:FindFirstChildOfClass("Humanoid")
+    if not ownHum or ownHum.Health <= 0 then return end
+    if not aimReady() then return end
+
+    local v = camera.ViewportSize
+    local center = Vector2.new(v.X / 2, v.Y / 2)
+    local camPos = camera.CFrame.Position
+
+    local function evaluate(p, limit)
+        if not isEnemy(p) then return nil end
+        local char = p.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return nil end
+        local pos = bonePos(char, CFG.AimbotBone)
+        if not pos then return nil end
+        local sp, on = camera:WorldToViewportPoint(pos)
+        if not on or sp.Z <= 0 then return nil end
+        local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+        if d > limit then return nil end
+        if CFG.AimbotVisCheck and not lineClear(camPos, pos, char, ownChar) then return nil end
+        return pos, d
+    end
+
+    local targetPos
+    if CFG.AimbotSticky and aimTarget then
+        targetPos = evaluate(aimTarget, CFG.AimbotFOV * 1.3)
+        if not targetPos then aimTarget = nil end
+    end
+    if not targetPos then
+        local bestD = math.huge
+        for _, p in ipairs(Players:GetPlayers()) do
+            local pos, d = evaluate(p, CFG.AimbotFOV)
+            if pos and d < bestD then
+                bestD, targetPos, aimTarget = d, pos, p
+            end
+        end
+    end
+    if not targetPos then return end
+
+    local dp, dy = aimDelta(targetPos)
+    if CFG.AimbotSmooth <= 0 then
+        aimApply(dp, dy) -- anında kilitlenme
+    else
+        local base = 1 - (CFG.AimbotSmooth / 100) * 0.95
+        local k = 1 - (1 - base) ^ (dt * 60)
+        aimApply(dp * k, dy * k)
+    end
+end)
+
+-- ============================================================
+-- RAGE BOT
+-- ============================================================
+local rage = { pressed = false, releaseAt = 0, lastShot = 0, locked = false }
+
+local function setMouse(down)
+    if down and mouse1press then pcall(mouse1press); return end
+    if (not down) and mouse1release then pcall(mouse1release); return end
+    local v = camera.ViewportSize
+    pcall(VIM.SendMouseButtonEvent, VIM, v.X / 2, v.Y / 2, 0, down, game, 0)
+end
+
+local function setLock(on)
+    if not Move then return end
+    if on and not rage.locked then
+        rage.locked = true
+        callGame(Move.setLocked, true)
+    elseif (not on) and rage.locked then
+        rage.locked = false
+        callGame(Move.setLocked, false)
+    end
+end
+
+local function rageRelease()
+    if rage.pressed then
+        rage.pressed = false
+        setMouse(false)
+    end
+    setLock(false)
+end
+
+local function sampleOffsets(part)
+    local s = part.Size
+    return {
+        Vector3.zero,
+        Vector3.new(0,  s.Y * 0.35, 0), Vector3.new(0, -s.Y * 0.35, 0),
+        Vector3.new( s.X * 0.35, 0, 0), Vector3.new(-s.X * 0.35, 0, 0),
+    }
+end
+
+-- seçili hitbox'lar sırayla denenir, görünür ilk nokta döner
+local function findAimPoint(origin, char, ownChar)
+    for _, cat in ipairs(HB_ORDER) do
+        if CFG.RageHitboxes[cat] then
+            for _, n in ipairs(HB_PARTS[cat]) do
+                local part = char:FindFirstChild(n)
+                if part and part:IsA("BasePart") then
+                    if not CFG.RageVisCheck then return part, part.Position end
+                    local offs = CFG.RageMultiPoint and sampleOffsets(part) or { Vector3.zero }
+                    for _, o in ipairs(offs) do
+                        local pos = part.CFrame:PointToWorldSpace(o)
+                        if lineClear(origin, pos, char, ownChar) then return part, pos end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local rageStep = guard("rage", function(dt)
+    if not CFG.RageEnabled or menuOpen then rageRelease(); return end
+
+    local ownChar = localPlayer.Character
+    local ownHum  = ownChar and ownChar:FindFirstChildOfClass("Humanoid")
+    if not ownHum or ownHum.Health <= 0 then rageRelease(); return end
+    if not aimReady() then return end
+
+    local cf     = camera.CFrame
+    local camPos = cf.Position
+    local look   = cf.LookVector
+    local origin = camPos
+    if CFG.RageOrigin == "Head" then
+        local head = ownChar:FindFirstChild("Head")
+        if head then origin = head.Position end
+    end
+
+    local bestScore, bestPart, bestPos = math.huge, nil, nil
+    for _, p in ipairs(Players:GetPlayers()) do
+        if not isEnemy(p) then continue end
+        local char = p.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not hum or not root or hum.Health <= 0 then continue end
+        if CFG.RageSkipFF and char:FindFirstChildOfClass("ForceField") then continue end
+
+        local off  = root.Position - camPos
+        local dist = off.Magnitude
+        if dist > CFG.RageMaxDist or dist < 0.1 then continue end
+
+        local ang = math.deg(math.acos(math.clamp(look:Dot(off.Unit), -1, 1)))
+        if ang > CFG.RageFOV then continue end
+
+        local score
+        if CFG.RageSort == "FOV" then score = ang
+        elseif CFG.RageSort == "Health" then score = hum.Health
+        else score = dist end
+        if score >= bestScore then continue end
+
+        local part, pos = findAimPoint(origin, char, ownChar)
+        if part then bestScore, bestPart, bestPos = score, part, pos end
+    end
+
+    if not bestPart then rageRelease(); return end
+
+    local aimPos = bestPos + bestPart.AssemblyLinearVelocity * CFG.RagePrediction
+    local dp, dy = aimDelta(aimPos)
+    local err = math.sqrt(dp * dp + dy * dy)
+    aimApply(dp, dy)
+
+    -- sadece kamera zaten hedefteyken ateş et: aynı karede çevirip ateşlemek mermiyi boşa gönderiyordu
+    local weaponId = ownChar:GetAttribute("EquippedWeaponId")
+    local want = CFG.RageAutoFire and err <= CFG.RageTolerance and weaponId ~= "Knife"
+    local t = os.clock()
+
+    if CFG.RageFireMode == "Hold" then
+        if want and not rage.pressed then
+            rage.pressed = true
+            setMouse(true)
+        elseif (not want) and rage.pressed then
+            rage.pressed = false
+            setMouse(false)
+        end
+    else
+        if rage.pressed and t >= rage.releaseAt then
+            rage.pressed = false
+            setMouse(false)
+        end
+        if want and not rage.pressed and (t - rage.lastShot) >= CFG.RageFireDelay then
+            rage.pressed = true
+            rage.lastShot = t
+            rage.releaseAt = t + 0.04
+            setMouse(true)
+        end
+    end
+
+    setLock(CFG.RageAutoStop and want)
+end)
+
+-- ============================================================
+-- SPINBOT + BHOP (Stepped, fizikten önce)
+-- ============================================================
+local spinAngle, jitterFlip, spinActive = 0, false, false
+
+local spinStep = guard("spin", function(dt)
+    local char = localPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    local usable = CFG.SpinEnabled and hrp and hum and hum.Health > 0 and not hum.Sit
+
+    if usable then
+        spinActive = true
+        hum.AutoRotate = false
+        local yaw
+        local mode = CFG.SpinMode
+        if mode == "Spin" then
+            local dir = CFG.SpinReverse and -1 or 1
+            spinAngle = (spinAngle + math.rad(CFG.SpinSpeed) * dt * dir) % (math.pi * 2)
+            yaw = spinAngle
+        else
+            local look = camera.CFrame.LookVector
+            local base = math.atan2(-look.X, -look.Z)
+            if mode == "Jitter" then
+                jitterFlip = not jitterFlip
+                yaw = base + math.rad(CFG.JitterAngle) * (jitterFlip and 1 or -1)
+            elseif mode == "Random" then
+                yaw = math.rad(math.random(0, 359))
+            else -- Backwards
+                yaw = base + math.pi
+            end
+        end
+        hrp.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, yaw, 0)
+    elseif spinActive then
+        spinActive = false
+        if hum then hum.AutoRotate = true end
+    end
+end)
+
+-- Hız boost'u yok (speed ban sebebi). Sadece yere değince tekrar zıplatır.
+local bhopStep = guard("bhop", function()
+    if not CFG.Bhop then return end
+    if UserInputService:GetFocusedTextBox() then return end
+    if not UserInputService:IsKeyDown(Enum.KeyCode.Space) then return end
+    local hum = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return end
+    if hum.FloorMaterial ~= Enum.Material.Air and hum:GetState() ~= Enum.HumanoidStateType.Jumping then
+        hum.Jump = true
+    end
+end)
+
+-- ============================================================
+-- THIRDPERSON (kamera script'inden sonra offset, sonraki karede script'ten önce geri alır)
+-- ============================================================
+local tpBase = nil
+local tpParts, tpNext = {}, 0
+
+local tpPre = guard("tpPre", function()
+    if tpBase then
+        camera.CFrame = tpBase
+        tpBase = nil
+    end
+end)
+
+local tpPost = guard("tpPost", function()
+    if not CFG.ThirdPerson then return end
+    local char = localPlayer.Character
+    if not char then return end
+
+    local cf = camera.CFrame
+    tpBase = cf
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char }
+    params.IgnoreWater = true
+    params.RespectCanCollide = true
+
+    local want = cf.Position - cf.LookVector * CFG.ThirdDistance + cf.UpVector * CFG.ThirdHeight
+    local dir  = want - cf.Position
+    local hit  = workspace:Raycast(cf.Position, dir, params)
+    local pos  = want
+    if hit and dir.Magnitude > 0.01 then
+        pos = hit.Position - dir.Unit * 0.4
+    end
+    camera.CFrame = CFrame.new(pos) * (cf - cf.Position)
+
+    if os.clock() >= tpNext then
+        tpNext = os.clock() + 0.5
+        tpParts = {}
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then tpParts[#tpParts + 1] = d end
+        end
+    end
+    for _, part in ipairs(tpParts) do
+        if part.Parent then part.LocalTransparencyModifier = 0 end
+    end
+end)
+
+-- ============================================================
+-- NO SPREAD / NO RECOIL
+-- 1) Kamera tepmesi: Camera.addRecoil'i boşa çıkarır (Stizzyyy scriptindeki yöntem; sadece ekran sarsıntısı).
+-- 2) Silah verisi: WeaponConfig ve silah/recoil/spread adlı modüllerdeki spread/recoil benzeri
+--    sayıları sıfırlar, orijinalleri saklar. Oyun spread'i sunucuda hesaplıyorsa etkisi olmaz.
+-- ============================================================
+local PAT = {
+    spread = { "spread", "bloom", "inaccura", "deviation", "scatter", "cone" }, -- DOĞRULANMADI: tahmin
+    recoil = { "recoil", "kick", "punch" },                                      -- DOĞRULANMADI: tahmin
+}
+local MODULE_HINTS = { "weapon", "gun", "recoil", "spread", "fire", "shoot", "bullet", "accura", "ballistic" }
+
+local patchBackup, patchSeen = {}, {}
+local patchBusy, patchNext = false, 0
+local patchModules = nil
+
+local function matchKind(kind, name)
+    local n = tostring(name):lower()
+    for _, p in ipairs(PAT[kind]) do
+        if n:find(p, 1, true) then return true end
+    end
+    return false
+end
+
+local function zeroOf(v)
+    local t = typeof(v)
+    if t == "number" then return 0
+    elseif t == "Vector3" then return Vector3.zero
+    elseif t == "Vector2" then return Vector2.zero
+    elseif t == "NumberRange" then return NumberRange.new(0) end
+    return nil
+end
+
+local function patchSet(kind, t, k, old, apply, path)
+    local z = zeroOf(old)
+    if z == nil or old == z then return end
+    patchSeen[t] = patchSeen[t] or {}
+    local first = patchSeen[t][k] == nil
+    if apply then
+        if first then
+            patchSeen[t][k] = true
+            patchBackup[#patchBackup + 1] = { kind = kind, t = t, k = k, old = old }
+        end
+        pcall(function() t[k] = z end)
+    end
+    if first then
+        dlog(string.format("%s %s.%s = %s", apply and ("PATCH[" .. kind .. "]") or ("aday[" .. kind .. "]"), path, tostring(k), tostring(old)))
+    end
+end
+
+local function scanTable(kind, t, depth, path, apply, visited, budget, force)
+    if visited[t] or budget.n <= 0 then return end
+    visited[t] = true
+    for k, v in pairs(t) do
+        budget.n = budget.n - 1
+        if budget.n <= 0 then return end
+        local matches = force or (type(k) == "string" and matchKind(kind, k))
+        if matches and zeroOf(v) ~= nil then
+            patchSet(kind, t, k, v, apply, path)
+        elseif type(v) == "table" and depth < 4 then
+            scanTable(kind, v, depth + 1, path .. "." .. tostring(k), apply, visited, budget, matches)
+        end
+    end
+end
+
+local function collectPatchModules()
+    if patchModules then return patchModules end
+    local list = {}
+    if WCfg then list[#list + 1] = { name = "WeaponConfig", t = WCfg } end
+    local seen = {}
+    for _, root in ipairs({ PSc, RSShared }) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("ModuleScript") and not seen[d] then
+                    local ln = d.Name:lower()
+                    for _, h in ipairs(MODULE_HINTS) do
+                        if ln:find(h, 1, true) then
+                            seen[d] = true
+                            local t = callWait(require, d)
+                            if type(t) == "table" and t ~= WCfg then
+                                list[#list + 1] = { name = d:GetFullName(), t = t }
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    patchModules = list
+    return list
+end
+
+local function runPatchScan(kind, apply)
+    if patchBusy then return end
+    patchBusy = true
+    task.spawn(function()
+        local ok, err = pcall(function()
+            local mods = collectPatchModules()
+            local visited = {}
+            local budget = { n = 20000 }
+            for _, m in ipairs(mods) do
+                scanTable(kind, m.t, 0, m.name, apply, visited, budget, false)
+            end
+            -- WeaponConfig.get(id) taze tablo döndürüyorsa onu da tara
+            if WCfg and WCfg.ids and WCfg.get then
+                local ids = callWait(WCfg.ids)
+                if type(ids) == "table" then
+                    for _, id in ipairs(ids) do
+                        local cfgT = callWait(WCfg.get, id)
+                        if type(cfgT) == "table" then
+                            scanTable(kind, cfgT, 0, "WeaponConfig.get(" .. tostring(id) .. ")", apply, visited, budget, false)
+                        end
+                    end
+                end
+            end
+            if not apply then dlog("tarama bitti: " .. kind) end
+        end)
+        if not ok then dlog("tarama hatası: " .. tostring(err)) end
+        patchBusy = false
+    end)
+end
+
+local function patchRestore(kind)
+    local keep = {}
+    for _, b in ipairs(patchBackup) do
+        if b.kind == kind then
+            pcall(function() b.t[b.k] = b.old end)
+            if patchSeen[b.t] then patchSeen[b.t][b.k] = nil end
+        else
+            keep[#keep + 1] = b
+        end
+    end
+    patchBackup = keep
+end
+
+local recoilOrig = nil
+local function setCamRecoil(on)
+    if not Cam then return end
+    if on and not recoilOrig and Cam.addRecoil then
+        recoilOrig = Cam.addRecoil
+        Cam.addRecoil = function() end
+    elseif (not on) and recoilOrig then
+        Cam.addRecoil = recoilOrig
+        recoilOrig = nil
+    end
+end
+
+local patchStep = guard("patch", function()
+    setCamRecoil(CFG.NoRecoil)
+    local wantSpread, wantRecoil = CFG.NoSpread, CFG.NoRecoil
+    if not (wantSpread or wantRecoil) then return end
+    -- bulunan girdileri her karede sıfırda tut
+    for _, b in ipairs(patchBackup) do
+        if (b.kind == "spread" and wantSpread) or (b.kind == "recoil" and wantRecoil) then
+            pcall(function() b.t[b.k] = zeroOf(b.old) end)
+        end
+    end
+    if os.clock() >= patchNext and not patchBusy then
+        patchNext = os.clock() + 4
+        if wantSpread then runPatchScan("spread", true) end
+        if wantRecoil then runPatchScan("recoil", true) end
+    end
+end)
+
+-- ============================================================
+-- DEBUG
+-- ============================================================
+local function dumpTable(t, depth, prefix, out, budget)
+    for k, v in pairs(t) do
+        if budget.n <= 0 then return end
+        budget.n = budget.n - 1
+        if type(v) == "table" and depth < 2 then
+            out[#out + 1] = prefix .. tostring(k) .. " = {"
+            dumpTable(v, depth + 1, prefix .. "  ", out, budget)
+            out[#out + 1] = prefix .. "}"
+        else
+            out[#out + 1] = prefix .. tostring(k) .. " = " .. tostring(v)
+        end
+    end
+end
+
+local function dumpWeapon()
+    local char = localPlayer.Character
+    local id = char and char:GetAttribute("EquippedWeaponId")
+    if not id then dlog("EquippedWeaponId yok (silahı kuşan)"); return end
+    dlog("silah: " .. tostring(id))
+    if not (WCfg and WCfg.get) then dlog("WeaponConfig.get yok"); return end
+    local cfgT = callWait(WCfg.get, id)
+    if type(cfgT) ~= "table" then dlog("config tablosu alınamadı"); return end
+    local out, budget = {}, { n = 150 }
+    dumpTable(cfgT, 0, "  ", out, budget)
+    for _, line in ipairs(out) do dlog(line) end
+end
+
+local function dumpRemotes()
+    local n = 0
+    for _, d in ipairs(game:GetDescendants()) do
+        if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+            local full = d:GetFullName()
+            if not full:find("RobloxReplicatedStorage", 1, true) then
+                n = n + 1
+                if n > 150 then dlog("... 150 remote'ta kesildi"); return end
+                dlog(d.ClassName .. " " .. full)
+            end
+        end
+    end
+    dlog("toplam remote: " .. n)
+end
+
+local function fmtArg(v)
+    local t = typeof(v)
+    if t == "string" then return string.format("%q", v)
+    elseif t == "Instance" then
+        local ok, n = pcall(function() return v:GetFullName() end)
+        return ok and n or "Instance"
+    elseif t == "table" then return "{table}"
+    else return tostring(v) end
+end
+
+local spyHooked = false
+pcall(function()
+    if not (hookmetamethod and getnamecallmethod) then return end
+    local wrapC = newcclosure or function(f) return f end
+    local old
+    old = hookmetamethod(game, "__namecall", wrapC(function(self, ...)
+        if alive and CFG.RemoteSpy then
+            local m = getnamecallmethod()
+            if (m == "FireServer" or m == "InvokeServer") and not (checkcaller and checkcaller()) then
+                local args = table.pack(...)
+                task.defer(function()
+                    local ok, name = pcall(function() return self:GetFullName() end)
+                    local parts = {}
+                    for i = 1, math.min(args.n, 6) do parts[#parts + 1] = fmtArg(args[i]) end
+                    dlog(string.format("%s %s(%s)", m, ok and name or "?", table.concat(parts, ", ")))
+                end)
+            end
+        end
+        return old(self, ...)
+    end))
+    spyHooked = true
+end)
+
+-- ============================================================
+-- UI KÜTÜPHANESİ (Neverlose tarzı)
+-- ============================================================
+local setters = {}
+local listening = nil
+local orderN = 0
+local function ord() orderN = orderN + 1; return orderN end
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    if parent then o.Parent = parent end
+    return o
+end
+
+local function corner(o, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 6)
+    c.Parent = o
+    return c
+end
+
+local function stroke(o, color, transparency, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color
+    s.Transparency = transparency or 0
+    s.Thickness = thickness or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = o
+    return s
+end
+
+local function tween(o, t, props)
+    TweenService:Create(o, TweenInfo.new(t, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local gui = new("ScreenGui", {
+    Name = "DexterHub", ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    IgnoreGuiInset = true, DisplayOrder = 999,
+})
+local okParent = pcall(function()
+    gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+end)
+if not okParent then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
+
+local vpInit = camera.ViewportSize
+local WIN_W = math.min(760, vpInit.X - 30)
+local WIN_H = math.min(480, vpInit.Y - 30)
+local SB_W  = 168
+
+local glow = new("ImageLabel", {
+    Image = "rbxassetid://6015897843", ImageColor3 = COL.accent, ImageTransparency = 0.5,
+    BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Slice,
+    SliceCenter = Rect.new(49, 49, 450, 450), ZIndex = 0, Visible = false,
+}, gui)
+
+local main = new("Frame", {
+    Name = "Main", Size = UDim2.fromOffset(WIN_W, WIN_H),
+    Position = UDim2.new(0.5, -WIN_W / 2, 0.5, -WIN_H / 2),
+    BackgroundColor3 = COL.win, BorderSizePixel = 0, Visible = false, Active = true,
+}, gui)
+corner(main, 8)
+stroke(main, COL.accent, 0.55, 1)
+
+local function syncGlow()
+    glow.Visible = main.Visible
+    glow.Position = UDim2.fromOffset(main.AbsolutePosition.X - 28, main.AbsolutePosition.Y - 28)
+    glow.Size = UDim2.fromOffset(main.AbsoluteSize.X + 56, main.AbsoluteSize.Y + 56)
+end
+for _, prop in ipairs({ "AbsolutePosition", "AbsoluteSize", "Visible" }) do
+    track(main:GetPropertyChangedSignal(prop):Connect(syncGlow))
+end
+
+-- sidebar
+local sidebar = new("Frame", {
+    Size = UDim2.new(0, SB_W, 1, 0), BackgroundColor3 = COL.side, BorderSizePixel = 0,
+}, main)
+corner(sidebar, 8)
+new("Frame", { -- sidebar'ın sağ köşelerini düzleştirir
+    Position = UDim2.new(1, -10, 0, 0), Size = UDim2.new(0, 10, 1, 0),
+    BackgroundColor3 = COL.side, BorderSizePixel = 0,
+}, sidebar)
+
+new("TextLabel", {
+    Text = "DEXTERHUB", Font = Enum.Font.GothamBlack, TextSize = 19, TextColor3 = Color3.new(1, 1, 1),
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(18, 14), Size = UDim2.fromOffset(140, 26),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, sidebar)
+
+local tabList = new("ScrollingFrame", {
+    Position = UDim2.fromOffset(0, 52), Size = UDim2.new(1, 0, 1, -118),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
+    CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, sidebar)
+new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, tabList)
+new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, tabList)
+
+-- kullanıcı kartı
+local userCard = new("Frame", {
+    Position = UDim2.new(0, 0, 1, -58), Size = UDim2.new(1, 0, 0, 58), BackgroundTransparency = 1,
+}, sidebar)
+new("Frame", {
+    Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 0, 1),
+    BackgroundColor3 = COL.line, BorderSizePixel = 0,
+}, userCard)
+local avatar = new("ImageLabel", {
+    Position = UDim2.fromOffset(14, 12), Size = UDim2.fromOffset(34, 34),
+    BackgroundColor3 = COL.ctl, BorderSizePixel = 0,
+    Image = "rbxthumb://type=AvatarHeadShot&id=" .. tostring(localPlayer.UserId) .. "&w=48&h=48",
+}, userCard)
+corner(avatar, 6)
+new("TextLabel", {
+    Text = localPlayer.DisplayName, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = COL.text,
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(56, 12), Size = UDim2.new(1, -62, 0, 16),
+    TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+}, userCard)
+local sessionLabel = new("TextLabel", {
+    Text = "00:00:00", Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = COL.muted,
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(56, 29), Size = UDim2.new(1, -62, 0, 14),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, userCard)
+
+-- üst bar
+local topbar = new("Frame", {
+    Position = UDim2.fromOffset(SB_W, 0), Size = UDim2.new(1, -SB_W, 0, 50), BackgroundTransparency = 1,
+}, main)
+
+local function topButton(text, x, w)
+    local b = new("TextButton", {
+        Text = text, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = COL.text,
+        BackgroundColor3 = COL.ctl, BorderSizePixel = 0, AutoButtonColor = false,
+        Position = UDim2.fromOffset(x, 11), Size = UDim2.fromOffset(w, 28),
+    }, topbar)
+    corner(b, 5)
+    stroke(b, COL.line, 0, 1)
+    b.MouseEnter:Connect(function() tween(b, 0.12, { BackgroundColor3 = COL.line }) end)
+    b.MouseLeave:Connect(function() tween(b, 0.15, { BackgroundColor3 = COL.ctl }) end)
+    return b
+end
+
+local saveBtn   = topButton("▣  Save", 14, 84)
+local cfgBtn    = topButton("Global  ▾", 106, 150)
+local closeBtn  = topButton("✕", 0, 28)
+closeBtn.AnchorPoint = Vector2.new(1, 0)
+closeBtn.Position = UDim2.new(1, -14, 0, 11)
+
+-- sürükleme (sidebar logosu + üst bar)
+do
+    local dragging, dragStart, startPos
+    local function bindDrag(handle)
+        track(handle.InputBegan:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging, dragStart, startPos = true, i.Position, main.Position
+            end
+        end))
+    end
+    bindDrag(topbar)
+    bindDrag(sidebar)
+    track(UserInputService.InputChanged:Connect(function(i)
+        if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+            local d = i.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end))
+end
+
+local content = new("Frame", {
+    Position = UDim2.fromOffset(SB_W + 12, 54), Size = UDim2.new(1, -(SB_W + 24), 1, -66),
+    BackgroundTransparency = 1, ClipsDescendants = true,
+}, main)
+
+local overlay = new("Frame", {
+    Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 100,
+}, gui)
+
+local toasts = new("Frame", {
+    AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -16, 1, -16),
+    Size = UDim2.fromOffset(260, 300), BackgroundTransparency = 1, ZIndex = 120,
+}, gui)
+new("UIListLayout", {
+    Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+    VerticalAlignment = Enum.VerticalAlignment.Bottom, HorizontalAlignment = Enum.HorizontalAlignment.Right,
+}, toasts)
+
+local function notify(msg)
+    local f = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundColor3 = COL.group, BorderSizePixel = 0, LayoutOrder = ord(), ZIndex = 121,
+    }, toasts)
+    corner(f, 6)
+    stroke(f, COL.accent, 0.4, 1)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
+        PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12),
+    }, f)
+    new("TextLabel", {
+        Text = msg, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = COL.text,
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 122,
+    }, f)
+    task.delay(3.2, function()
+        if f.Parent then f:Destroy() end
+    end)
+end
+
+-- sekmeler
+local pages, tabItems = {}, {}
+
+local function selectTab(name)
+    for n, pg in pairs(pages) do pg.Visible = (n == name) end
+    for n, it in pairs(tabItems) do
+        local on = (n == name)
+        it.bg.BackgroundTransparency = on and 0 or 1
+        it.text.TextColor3 = on and Color3.new(1, 1, 1) or COL.muted
+        it.icon.TextColor3 = on and COL.accent or COL.muted
+    end
+end
+
+local function category(text)
+    new("TextLabel", {
+        Text = text, Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = COL.muted,
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 26), LayoutOrder = ord(),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, tabList)
+end
+
+local Ctl = {}
+Ctl.__index = Ctl
+
+local function newTab(name, icon)
+    local item = new("TextButton", {
+        Text = "", AutoButtonColor = false, BackgroundColor3 = Color3.fromRGB(14, 34, 56),
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = ord(), BorderSizePixel = 0,
+    }, tabList)
+    corner(item, 5)
+    local iconL = new("TextLabel", {
+        Text = icon, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = COL.muted,
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(20, 30),
+    }, item)
+    local textL = new("TextLabel", {
+        Text = name, Font = Enum.Font.GothamMedium, TextSize = 13, TextColor3 = COL.muted,
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(36, 0), Size = UDim2.new(1, -40, 1, 0),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, item)
+    tabItems[name] = { bg = item, text = textL, icon = iconL }
+
+    local pg = new("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = COL.accent,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
+    }, content)
+    local holder = new("Frame", {
+        Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+    }, pg)
+    local left = new("Frame", {
+        Size = UDim2.new(0.5, -5, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+    }, holder)
+    local right = new("Frame", {
+        Position = UDim2.new(0.5, 5, 0, 0), Size = UDim2.new(0.5, -5, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+    }, holder)
+    new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, left)
+    new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, right)
+    pages[name] = pg
+
+    item.MouseButton1Click:Connect(function() selectTab(name) end)
+    if next(pages, nil) and #content:GetChildren() == 1 then selectTab(name) end
+
+    local tab = { left = left, right = right }
+    function tab:group(side, title)
+        local col = side == "left" and self.left or self.right
+        local g = new("Frame", {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundColor3 = COL.group, BorderSizePixel = 0, LayoutOrder = ord(),
+        }, col)
+        corner(g, 6)
+        stroke(g, COL.line, 0.2, 1)
+        new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, g)
+        new("UIPadding", { PaddingBottom = UDim.new(0, 8) }, g)
+        new("TextLabel", {
+            Text = title, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = Color3.new(1, 1, 1),
+            BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 32), LayoutOrder = 0,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, g).Parent = g
+        local gl = g:FindFirstChildOfClass("TextLabel")
+        new("UIPadding", { PaddingLeft = UDim.new(0, 12) }, gl)
+        return setmetatable({ frame = g }, Ctl)
+    end
+    return tab
+end
+
+local function rowOf(group, h)
+    return new("Frame", {
+        Size = UDim2.new(1, 0, 0, h or 26), BackgroundTransparency = 1, LayoutOrder = ord(),
+    }, group.frame)
+end
+
+local function rowLabel(r, text)
+    return new("TextLabel", {
+        Text = text, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = COL.text,
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0.55, -12, 1, 0),
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, r)
+end
+
+local function bindText(v)
+    local s = tostring(v):gsub("MouseButton", "M")
+    return "[" .. s .. "]"
+end
+
+-- popup (dropdown listesi)
+local popup = nil
+local function closePopup()
+    if popup then
+        popup.frame:Destroy()
+        popup = nil
+    end
+end
+
+local function openPopup(anchor, options, isChosen, onPick, multi)
+    closePopup()
+    local abs, size = anchor.AbsolutePosition, anchor.AbsoluteSize
+    local f = new("Frame", {
+        Position = UDim2.fromOffset(abs.X, abs.Y + size.Y + 2),
+        Size = UDim2.fromOffset(math.max(size.X, 120), #options * 22 + 4),
+        BackgroundColor3 = COL.ctl, BorderSizePixel = 0, ZIndex = 101,
+    }, overlay)
+    corner(f, 4)
+    stroke(f, COL.accent, 0.5, 1)
+    local btns = {}
+    local function paint()
+        for opt, b in pairs(btns) do
+            b.TextColor3 = isChosen(opt) and COL.accent or COL.text
+        end
+    end
+    for i, opt in ipairs(options) do
+        local b = new("TextButton", {
+            Text = opt, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = COL.text,
+            BackgroundTransparency = 1, AutoButtonColor = false,
+            Position = UDim2.fromOffset(2, 2 + (i - 1) * 22), Size = UDim2.new(1, -4, 0, 22),
+            TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 102,
+        }, f)
+        new("UIPadding", { PaddingLeft = UDim.new(0, 8) }, b)
+        btns[opt] = b
+        b.MouseButton1Click:Connect(function()
+            onPick(opt)
+            if multi then paint() else closePopup() end
+        end)
+    end
+    paint()
+    popup = { frame = f, anchor = anchor }
+end
+
+function Ctl:toggle(text, key, cb, bindKey)
+    local r = rowOf(self, 26)
+    rowLabel(r, text)
+    local sw = new("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
+        Size = UDim2.fromOffset(28, 14), BackgroundColor3 = COL.off, BorderSizePixel = 0,
+    }, r)
+    corner(sw, 7)
+    local knob = new("Frame", {
+        Size = UDim2.fromOffset(10, 10), Position = UDim2.new(0, 2, 0.5, -5),
+        BackgroundColor3 = Color3.fromRGB(165, 178, 196), BorderSizePixel = 0,
+    }, sw)
+    corner(knob, 5)
+    local btn = new("TextButton", {
+        Text = "", BackgroundTransparency = 1, Position = UDim2.new(0.55, 0, 0, 0), Size = UDim2.new(0.45, 0, 1, 0),
+    }, r)
+
+    local function render(on)
+        tween(sw, 0.12, { BackgroundColor3 = on and COL.accent or COL.off })
+        tween(knob, 0.12, {
+            Position = on and UDim2.new(1, -12, 0.5, -5) or UDim2.new(0, 2, 0.5, -5),
+            BackgroundColor3 = on and Color3.new(1, 1, 1) or Color3.fromRGB(165, 178, 196),
+        })
+    end
+    local function set(v, silent)
+        CFG[key] = v and true or false
+        render(CFG[key])
+        if cb and not silent then cb(CFG[key]) end
+    end
+    setters[key] = set
+    set(CFG[key], true)
+    btn.MouseButton1Click:Connect(function() set(not CFG[key]) end)
+
+    if bindKey then
+        local chip = new("TextButton", {
+            Text = bindText(CFG[bindKey]), Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = COL.muted,
+            BackgroundTransparency = 1, AutoButtonColor = false,
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -48, 0.5, 0), Size = UDim2.fromOffset(52, 18),
+            TextXAlignment = Enum.TextXAlignment.Right,
+        }, r)
+        local function setBind(v)
+            CFG[bindKey] = v
+            chip.Text = bindText(v)
+            chip.TextColor3 = COL.muted
+        end
+        setters[bindKey] = setBind
+        chip.MouseButton1Click:Connect(function()
+            closePopup()
+            listening = { set = setBind, chip = chip }
+            chip.Text = "[...]"
+            chip.TextColor3 = COL.accent
+        end)
+    end
+end
+
+function Ctl:keybind(text, key)
+    local r = rowOf(self, 26)
+    rowLabel(r, text)
+    local chip = new("TextButton", {
+        Text = bindText(CFG[key]), Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = COL.text,
+        BackgroundColor3 = COL.ctl, BorderSizePixel = 0, AutoButtonColor = false,
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(84, 18),
+    }, r)
+    corner(chip, 4)
+    stroke(chip, COL.line, 0, 1)
+    local function set(v)
+        CFG[key] = v
+        chip.Text = bindText(v)
+        chip.TextColor3 = COL.text
+    end
+    setters[key] = set
+    chip.MouseButton1Click:Connect(function()
+        closePopup()
+        listening = { set = set, chip = chip }
+        chip.Text = "[...]"
+        chip.TextColor3 = COL.accent
+    end)
+end
+
+function Ctl:slider(text, key, minV, maxV, step, fmt, cb)
+    fmt = fmt or "%d"
+    local dec  = tonumber(fmt:match("%.(%d)f")) or 0
+    local mult = 10 ^ dec
+    local r = rowOf(self, 26)
+    rowLabel(r, text)
+    local val = new("TextLabel", {
+        Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1),
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(40, 16),
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, r)
+    local bar = new("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -56, 0.5, 0),
+        Size = UDim2.new(0.38, 0, 0, 4), BackgroundColor3 = COL.off, BorderSizePixel = 0,
+    }, r)
+    corner(bar, 2)
+    local fill = new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = COL.accent, BorderSizePixel = 0 }, bar)
+    corner(fill, 2)
+    local dot = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(1, 0.5),
+        Size = UDim2.fromOffset(8, 8), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
+    }, fill)
+    corner(dot, 4)
+    local hit = new("TextButton", {
+        Text = "", BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -52, 0.5, 0), Size = UDim2.new(0.38, 8, 1, 0),
+    }, r)
+
+    local function set(v, silent)
+        v = math.clamp(tonumber(v) or minV, minV, maxV)
+        v = math.floor(v / step + 0.5) * step
+        v = math.floor(v * mult + 0.5) / mult
+        CFG[key] = v
+        fill.Size = UDim2.fromScale((v - minV) / (maxV - minV), 1)
+        val.Text = string.format(fmt, v)
+        if cb and not silent then cb(v) end
+    end
+    setters[key] = set
+    set(CFG[key], true)
+
+    local function fromX(x)
+        local w = math.max(bar.AbsoluteSize.X, 1)
+        set(minV + (maxV - minV) * math.clamp((x - bar.AbsolutePosition.X) / w, 0, 1))
+    end
+    local sliding = false
+    hit.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then
+            closePopup()
+            sliding = true
+            fromX(i.Position.X)
+        end
+    end)
+    track(UserInputService.InputChanged:Connect(function(i)
+        if sliding and i.UserInputType == Enum.UserInputType.MouseMovement then fromX(i.Position.X) end
+    end))
+    track(UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then sliding = false end
+    end))
+end
+
+function Ctl:dropdown(text, key, options, cb)
+    local r = rowOf(self, 26)
+    rowLabel(r, text)
+    local box = new("TextButton", {
+        Text = "", BackgroundColor3 = COL.ctl, BorderSizePixel = 0, AutoButtonColor = false,
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.new(0.42, 0, 0, 20),
+    }, r)
+    corner(box, 4)
+    stroke(box, COL.line, 0, 1)
+    local txt = new("TextLabel", {
+        Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = COL.text, BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -24, 1, 0),
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, box)
+    new("TextLabel", {
+        Text = "▾", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = COL.muted, BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -6, 0, 0), Size = UDim2.fromOffset(12, 20),
+    }, box)
+
+    local multi = type(CFG[key]) == "table"
+    local function paint()
+        if multi then
+            local sel = {}
+            for _, o in ipairs(options) do
+                if CFG[key][o] then sel[#sel + 1] = o end
+            end
+            txt.Text = #sel > 0 and table.concat(sel, ", ") or "None"
+        else
+            txt.Text = tostring(CFG[key])
+        end
+    end
+    local function set(v, silent)
+        if multi then
+            if type(v) ~= "table" then return end
+            for _, o in ipairs(options) do
+                if v[o] ~= nil then CFG[key][o] = v[o] and true or false end
+            end
+        else
+            if not table.find(options, v) then return end
+            CFG[key] = v
+        end
+        paint()
+        if cb and not silent then cb(CFG[key]) end
+    end
+    setters[key] = set
+    paint()
+
+    box.MouseButton1Click:Connect(function()
+        if popup and popup.anchor == box then closePopup(); return end
+        if multi then
+            openPopup(box, options,
+                function(o) return CFG[key][o] == true end,
+                function(o) CFG[key][o] = not CFG[key][o] paint() if cb then cb(CFG[key]) end end,
+                true)
+        else
+            openPopup(box, options,
+                function(o) return CFG[key] == o end,
+                function(o) CFG[key] = o paint() if cb then cb(o) end end,
+                false)
+        end
+    end)
+end
+
+function Ctl:button(text, fn)
+    local r = rowOf(self, 30)
+    local b = new("TextButton", {
+        Text = text, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = COL.text,
+        BackgroundColor3 = COL.ctl, BorderSizePixel = 0, AutoButtonColor = false,
+        Position = UDim2.fromOffset(12, 3), Size = UDim2.new(1, -24, 0, 24),
+    }, r)
+    corner(b, 4)
+    stroke(b, COL.line, 0, 1)
+    b.MouseEnter:Connect(function() tween(b, 0.12, { BackgroundColor3 = COL.line }) end)
+    b.MouseLeave:Connect(function() tween(b, 0.15, { BackgroundColor3 = COL.ctl }) end)
+    b.MouseButton1Click:Connect(function() closePopup() fn() end)
+end
+
+function Ctl:label(text)
+    local l = new("TextLabel", {
+        Text = text, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COL.muted,
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        TextWrapped = true, LayoutOrder = ord(), TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+    }, self.frame)
+    new("UIPadding", {
+        PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), PaddingBottom = UDim.new(0, 4),
+    }, l)
+    return l
+end
+
+function Ctl:logbox(height)
+    local f = new("ScrollingFrame", {
+        Size = UDim2.new(1, -24, 0, height), Position = UDim2.fromOffset(12, 0),
+        BackgroundColor3 = COL.ctl, BorderSizePixel = 0, ScrollBarThickness = 3,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, LayoutOrder = ord(),
+    }, self.frame)
+    corner(f, 4)
+    logLabel = new("TextLabel", {
+        Text = table.concat(logLines, "\n"), Font = Enum.Font.Code, TextSize = 11, TextColor3 = COL.muted,
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(6, 4), Size = UDim2.new(1, -12, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    }, f)
+end
+
+-- ============================================================
+-- CONFIG DOSYASI
+-- ============================================================
+local CONFIG_DIR  = "DexterHub"
+local CONFIG_FILE = CONFIG_DIR .. "/config.json"
+
+local function saveConfig()
+    if not (writefile and makefolder) then notify("Bu executor'da writefile yok"); return end
+    pcall(function()
+        if isfolder and not isfolder(CONFIG_DIR) then makefolder(CONFIG_DIR) end
+    end)
+    local out = {}
+    for k, v in pairs(CFG) do
+        local t = type(v)
+        if t == "number" or t == "boolean" or t == "string" or t == "table" then out[k] = v end
+    end
+    local ok = pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(out)) end)
+    notify(ok and "Config saved" or "Config could not be saved")
+end
+
+local function loadConfig()
+    if not (readfile and isfile and isfile(CONFIG_FILE)) then notify("No saved config"); return end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+    if not ok or type(data) ~= "table" then notify("Config unreadable"); return end
+    for k, v in pairs(data) do
+        if setters[k] and type(CFG[k]) == type(v) then setters[k](v) end
+    end
+    notify("Config loaded")
+end
+
+local unload
+
+-- ============================================================
+-- MENÜ İÇERİĞİ
+-- ============================================================
+category("Aimbot")
+local tRage = newTab("Ragebot", "✛")
+local tAA   = newTab("Anti Aim", "⟳")
+local tLegit = newTab("Legitbot", "◎")
+category("Visuals")
+local tPlayers = newTab("Players", "☺")
+local tWorld   = newTab("World", "◐")
+category("Miscellaneous")
+local tMisc    = newTab("Main", "✦")
+local tScripts = newTab("Scripts", "☰")
+local tConfigs = newTab("Configs", "⚙")
+
+-- Ragebot
+do
+    local g = tRage:group("left", "Main")
+    g:toggle("Enabled", "RageEnabled", function(on) if not on then rageRelease() end end, "RageKey")
+    g:slider("Field of view", "RageFOV", 1, 180, 1, "%d°")
+    g:toggle("Show FOV circle", "ShowRageFOV")
+    g:toggle("Visible check", "RageVisCheck")
+    g:toggle("Multi-point", "RageMultiPoint")
+    g:toggle("Ignore non-solid parts", "RageIgnoreNonSolid")
+    g:dropdown("Ray origin", "RageOrigin", { "Camera", "Head" })
+
+    local a = tRage:group("left", "Accuracy")
+    a:toggle("Auto fire", "RageAutoFire")
+    a:dropdown("Fire mode", "RageFireMode", { "Pulse", "Hold" })
+    a:slider("Fire delay", "RageFireDelay", 0.02, 0.5, 0.01, "%.2f")
+    a:slider("Hit tolerance", "RageTolerance", 0.2, 8, 0.1, "%.1f°")
+    a:toggle("Auto stop", "RageAutoStop")
+
+    local s = tRage:group("right", "Selection")
+    s:dropdown("Hitboxes", "RageHitboxes", HB_ORDER)
+    s:dropdown("Target sort", "RageSort", { "Distance", "FOV", "Health" })
+    s:slider("Max distance", "RageMaxDist", 50, 2000, 10, "%d")
+    s:slider("Prediction", "RagePrediction", 0, 0.3, 0.01, "%.2f")
+    s:toggle("Skip ForceField", "RageSkipFF")
+    s:toggle("Team check", "TeamCheck")
+
+    local n = tRage:group("right", "Notes")
+    n:label("Fire mode: Pulse = her atışta fareyi kısa süre basılı tutar, Hold = hedef varken basılı tutar. Vandal gibi otomatik silahlarda ikisini de dene.")
+    n:label("Auto fire, kamera hedefe oturmadan ateş etmez (Hit tolerance). Mermi hâlâ boşa gidiyorsa Ray origin'i Head yap ve tolerance'ı düşür.")
+end
+
+-- Anti Aim
+do
+    local g = tAA:group("left", "Spinbot")
+    g:toggle("Enabled", "SpinEnabled")
+    g:dropdown("Mode", "SpinMode", { "Spin", "Jitter", "Random", "Backwards" })
+    g:slider("Spin speed", "SpinSpeed", 60, 3600, 10, "%d°/s")
+    g:toggle("Reverse direction", "SpinReverse")
+    g:slider("Jitter angle", "JitterAngle", 10, 180, 1, "%d°")
+    local n = tAA:group("right", "Notes")
+    n:label("Spin: sürekli döner. Jitter: kamera yönünün sağına/soluna sıçrar. Random: her karede rastgele. Backwards: kameranın tersine bakar.")
+end
+
+-- Legitbot
+do
+    local g = tLegit:group("left", "Main")
+    g:toggle("Enabled", "AimbotEnabled", nil, "AimbotKey")
+    g:dropdown("Mode", "AimbotMode", { "Hold", "Toggle", "Always" })
+    g:slider("FOV radius", "AimbotFOV", 30, 500, 5, "%d px")
+    g:slider("Smooth", "AimbotSmooth", 0, 100, 1, "%d")
+    g:dropdown("Bone", "AimbotBone", { "Head", "Chest", "Stomach" })
+    g:toggle("Visible check", "AimbotVisCheck")
+    g:toggle("Sticky target", "AimbotSticky")
+    g:toggle("Show FOV circle", "ShowFOV")
+    local n = tLegit:group("right", "Notes")
+    n:label("Enabled satırındaki [tuş] kutusuna tıklayıp istediğin tuşa veya fare tuşuna bas. Smooth 0 = anında kilitlenir. Rage bot açıkken bu aimbot kapalı kalır.")
+end
+
+-- Players
+do
+    local g = tPlayers:group("left", "ESP")
+    g:toggle("Box", "BoxESP")
+    g:toggle("Name", "NameESP")
+    g:toggle("Distance", "DistanceESP")
+    g:toggle("Health bar", "HealthBar")
+    g:slider("Max distance", "MaxDistance", 50, 2000, 10, "%d")
+end
+
+-- World
+do
+    local g = tWorld:group("left", "Camera")
+    g:toggle("Thirdperson", "ThirdPerson")
+    g:slider("Distance", "ThirdDistance", 3, 40, 1, "%d")
+    g:slider("Height", "ThirdHeight", -2, 6, 0.1, "%.1f")
+end
+
+-- Misc > Main
+do
+    local g = tMisc:group("left", "Movement")
+    g:toggle("Bunny hop (hold Space)", "Bhop")
+    g:label("Sadece yere değince tekrar zıplar. Hız boost'u yok.")
+
+    local w = tMisc:group("right", "Weapon")
+    w:toggle("No spread", "NoSpread", function(on) if on then patchNext = 0 else patchRestore("spread") end end)
+    w:toggle("No recoil", "NoRecoil", function(on)
+        if on then patchNext = 0 else patchRestore("recoil") end
+        setCamRecoil(on)
+    end)
+    w:label("No recoil, kamera tepmesini keser ve silah verisindeki recoil alanlarını sıfırlar. No spread sadece silah verisine bakar. Sunucu hesaplıyorsa etkisiz kalır; Scripts sekmesindeki araçlarla doğrula.")
+
+    local m = tMisc:group("left", "Menu")
+    m:keybind("Menu key", "MenuKey")
+end
+
+-- Scripts (debug)
+do
+    local g = tScripts:group("left", "Tools")
+    g:toggle("Remote spy", "RemoteSpy", function(on)
+        if on and not spyHooked then dlog("hookmetamethod yok, remote spy çalışmaz") end
+    end)
+    g:button("Dump equipped weapon config", dumpWeapon)
+    g:button("Dump remotes", dumpRemotes)
+    g:button("Scan spread candidates (no change)", function() runPatchScan("spread", false) end)
+    g:button("Scan recoil candidates (no change)", function() runPatchScan("recoil", false) end)
+    g:button("Clear log", function()
+        logLines = {}
+        if logLabel then logLabel.Text = "" end
+    end)
+    local l = tScripts:group("right", "Log")
+    l:logbox(300)
+end
+
+-- Configs
+do
+    local g = tConfigs:group("left", "Config")
+    g:button("Save config", saveConfig)
+    g:button("Load config", loadConfig)
+    local d = tConfigs:group("right", "Danger")
+    d:button("Unload DexterHub", function() unload() end)
+end
+
+selectTab("Ragebot")
+
+saveBtn.MouseButton1Click:Connect(saveConfig)
+cfgBtn.MouseButton1Click:Connect(function() selectTab("Configs") end)
+closeBtn.MouseButton1Click:Connect(function() main.Visible = false; menuOpen = false; closePopup() end)
+
+-- ============================================================
+-- INPUT
+-- ============================================================
+local function setMenu(v)
+    menuOpen = v
+    main.Visible = v
+    if not v then closePopup() end
+end
+
+track(UserInputService.InputBegan:Connect(function(input, gp)
+    -- popup dışına tıklanınca kapat
+    if popup and input.UserInputType == Enum.UserInputType.MouseButton1 then
+        local m = UserInputService:GetMouseLocation()
+        local function inside(f)
+            local p, s = f.AbsolutePosition, f.AbsoluteSize
+            return m.X >= p.X and m.X <= p.X + s.X and m.Y >= p.Y and m.Y <= p.Y + s.Y
+        end
+        if not inside(popup.frame) and not inside(popup.anchor) then closePopup() end
+    end
+
+    -- tuş atama
+    if listening then
+        local ut = input.UserInputType
+        if ut == Enum.UserInputType.Keyboard then
+            local name = input.KeyCode.Name
+            if input.KeyCode == Enum.KeyCode.Escape then name = "None" end
+            listening.set(name)
+            listening = nil
+        elseif ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.MouseButton2 or ut == Enum.UserInputType.MouseButton3 then
+            listening.set(ut.Name)
+            listening = nil
+        end
+        return
+    end
+
+    if gp then return end
+
+    if inputMatches(CFG.MenuKey, input) then
+        setMenu(not menuOpen)
+        return
+    end
+    if inputMatches(CFG.RageKey, input) and setters.RageEnabled then
+        setters.RageEnabled(not CFG.RageEnabled)
+        notify("Ragebot: " .. (CFG.RageEnabled and "ON" or "OFF"))
+        return
+    end
+    if CFG.AimbotMode == "Toggle" and inputMatches(CFG.AimbotKey, input) then
+        aimToggled = not aimToggled
+    end
+end))
+
+-- ============================================================
+-- UNLOAD
+-- ============================================================
+unload = function()
+    if not alive then return end
+    alive = false
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() RunService:UnbindFromRenderStep("DexterHub_Pre") end)
+    pcall(function() RunService:UnbindFromRenderStep("DexterHub_Aim") end)
+    pcall(function() RunService:UnbindFromRenderStep("DexterHub_Third") end)
+
+    rageRelease()
+    if tpBase then pcall(function() camera.CFrame = tpBase end); tpBase = nil end
+    if spinActive then
+        local hum = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum.AutoRotate = true end
+        spinActive = false
+    end
+    patchRestore("spread")
+    patchRestore("recoil")
+    setCamRecoil(false)
+
+    for p in pairs(espObjs) do removeESP(p) end
+    pcall(function() fovAim:Remove() end)
+    pcall(function() fovRage:Remove() end)
+    pcall(function() glow:Destroy() end)
+    pcall(function() gui:Destroy() end)
+    if GENV.DexterHubUnload == unload then GENV.DexterHubUnload = nil end
+    print("[DexterHub] unload tamam")
+end
+GENV.DexterHubUnload = unload
+
+-- ============================================================
+-- DÖNGÜLER
+-- ============================================================
+track(RunService.RenderStepped:Connect(function()
+    if not alive then return end
+    camera = workspace.CurrentCamera
+    circlesStep()
+    espStep()
+end))
+
+local CAM = Enum.RenderPriority.Camera.Value
+RunService:BindToRenderStep("DexterHub_Pre", CAM - 1, function()
+    if alive then tpPre() end
+end)
+-- kamera script'inden SONRA çalışır: addLook bir sonraki karede kameraya yansır, çift düzeltme olmaz
+RunService:BindToRenderStep("DexterHub_Aim", CAM + 1, function(dt)
+    if not alive then return end
+    rageStep(dt)
+    aimbotStep(dt)
+end)
+RunService:BindToRenderStep("DexterHub_Third", CAM + 2, function()
+    if alive then tpPost() end
+end)
+
+track(RunService.Stepped:Connect(function(_, dt)
+    if not alive then return end
+    spinStep(dt)
+    bhopStep()
+    patchStep()
+end))
+
+track(Players.PlayerRemoving:Connect(removeESP))
+
+local t0 = os.clock()
+task.spawn(function()
+    while alive do
+        local s = math.floor(os.clock() - t0)
+        sessionLabel.Text = string.format("%02d:%02d:%02d", s // 3600, s // 60 % 60, s % 60)
+        task.wait(1)
+    end
+end)
+
+notify("DexterHub v5 loaded — " .. CFG.MenuKey .. " opens the menu")
+print("[DexterHub v5] Yüklendi — Menü: " .. CFG.MenuKey)
